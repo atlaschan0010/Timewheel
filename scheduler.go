@@ -15,11 +15,28 @@ type Task struct {
 	Interval  int64       // 周期任务间隔（毫秒），0 表示非周期
 	Cancelled atomic.Bool // 取消标记（惰性删除）
 	Fn        func()      // 任务函数
+	state     *taskState
 }
 
 // IsPeriodic 判断是否为周期任务
 func (t *Task) IsPeriodic() bool {
 	return t.Interval > 0
+}
+
+func (t *Task) markCancelled() {
+	t.Cancelled.Store(true)
+	if t.state != nil {
+		t.state.cancelled.Store(true)
+	}
+}
+
+func (t *Task) isCancelled() bool {
+	return t.Cancelled.Load() || (t.state != nil && t.state.cancelled.Load())
+}
+
+type taskState struct {
+	cancelled atomic.Bool
+	periodic  bool
 }
 
 // Scheduler 自适应混合定时调度器
@@ -39,7 +56,11 @@ type Scheduler struct {
 	ctx     context.Context
 	cancel  context.CancelFunc
 	wg      sync.WaitGroup
+	taskWg  sync.WaitGroup
 	running atomic.Bool
+
+	taskMu    sync.Mutex
+	taskState map[string]*taskState
 
 	// 统计
 	tasksExecuted  atomic.Uint64
@@ -76,16 +97,25 @@ func New(cfg Config) *Scheduler {
 	if cfg.MigrationBatchSize <= 0 {
 		cfg.MigrationBatchSize = 128
 	}
+	tickInterval := cfg.TickInterval.Milliseconds()
+	if tickInterval <= 0 {
+		tickInterval = 1
+	}
+	nearTermThreshold := cfg.NearTermThreshold.Milliseconds()
+	if nearTermThreshold <= 0 {
+		nearTermThreshold = 1
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 
 	s := &Scheduler{
-		tickInterval:       cfg.TickInterval.Milliseconds(),
-		nearTermThreshold:  cfg.NearTermThreshold.Milliseconds(),
+		tickInterval:       tickInterval,
+		nearTermThreshold:  nearTermThreshold,
 		migrationBatchSize: cfg.MigrationBatchSize,
 		lazyDeleteEnabled:  cfg.LazyDeleteEnabled,
 		ctx:                ctx,
 		cancel:             cancel,
+		taskState:          make(map[string]*taskState),
 	}
 
 	s.nearTerm = NewSparseWheel()
@@ -109,6 +139,7 @@ func (s *Scheduler) Stop() {
 		s.cancel()
 		s.engine.Wake() // 唤醒引擎使其退出
 		s.wg.Wait()
+		s.taskWg.Wait()
 	}
 }
 
@@ -129,14 +160,18 @@ func (s *Scheduler) ScheduleWithID(id string, delay time.Duration, fn func()) st
 
 	now := time.Now().UnixMilli()
 	expireAt := now + delay.Milliseconds()
+	state := s.registerTask(id, false)
 
 	task := &Task{
 		ID:       id,
 		ExpireAt: expireAt,
 		Fn:       fn,
+		state:    state,
 	}
 
-	s.insertTask(task)
+	if !s.insertTask(task) {
+		s.unregisterTask(task)
+	}
 	return id
 }
 
@@ -150,21 +185,29 @@ func (s *Scheduler) SchedulePeriodicWithID(id string, interval time.Duration, fn
 	if interval <= 0 {
 		interval = 1 * time.Millisecond
 	}
+	intervalMs := interval.Milliseconds()
+	if intervalMs <= 0 {
+		intervalMs = 1
+	}
 
 	// 取消可能存在的同 ID 旧任务
 	s.cancelInternal(id)
 
 	now := time.Now().UnixMilli()
-	expireAt := now + interval.Milliseconds()
+	expireAt := now + intervalMs
+	state := s.registerTask(id, true)
 
 	task := &Task{
 		ID:       id,
 		ExpireAt: expireAt,
-		Interval: interval.Milliseconds(),
+		Interval: intervalMs,
 		Fn:       fn,
+		state:    state,
 	}
 
-	s.insertTask(task)
+	if !s.insertTask(task) {
+		s.unregisterTask(task)
+	}
 	return id
 }
 
@@ -179,35 +222,70 @@ func (s *Scheduler) Cancel(taskID string) bool {
 
 // cancelInternal 内部取消方法（不更新统计）
 func (s *Scheduler) cancelInternal(taskID string) bool {
+	cancelled := false
+
+	s.taskMu.Lock()
+	if state, exists := s.taskState[taskID]; exists {
+		state.cancelled.Store(true)
+		delete(s.taskState, taskID)
+		if state.periodic {
+			cancelled = true
+		}
+	}
+	s.taskMu.Unlock()
+
 	// 先在近期轮中查找（O(1)）
-	if s.nearTerm.Delete(taskID) {
-		return true
+	if s.lazyDeleteEnabled {
+		if task := s.nearTerm.Cancel(taskID); task != nil {
+			task.markCancelled()
+			cancelled = true
+		}
+	} else if task := s.nearTerm.DeleteTask(taskID); task != nil {
+		task.markCancelled()
+		cancelled = true
 	}
 
 	// 在远期结构中查找（O(log n)）
-	if task := s.farTerm.DeleteByID(taskID); task != nil {
-		return true
+	if s.lazyDeleteEnabled {
+		if task := s.farTerm.LazyDeleteByID(taskID); task != nil {
+			task.markCancelled()
+			cancelled = true
+		}
+	} else if task := s.farTerm.DeleteByID(taskID); task != nil {
+		task.markCancelled()
+		cancelled = true
 	}
 
-	return false
+	if cancelled {
+		s.engine.ResetEarliestExpire()
+		s.engine.Wake()
+	}
+	return cancelled
 }
 
 // insertTask 插入任务到合适的存储结构
-func (s *Scheduler) insertTask(task *Task) {
+func (s *Scheduler) insertTask(task *Task) bool {
+	if task.isCancelled() || s.isStopped() {
+		return false
+	}
+
 	now := time.Now().UnixMilli()
 	delay := task.ExpireAt - now
+	wakeAt := task.ExpireAt
 
 	if delay < s.nearTermThreshold {
 		// 近期任务 -> 稀疏时间轮
-		tick := task.ExpireAt / s.tickInterval
+		tick := s.tickForTask(task, now)
 		s.nearTerm.Insert(tick, task)
+		wakeAt = tick * s.tickInterval
 	} else {
 		// 远期任务 -> 跳表
 		s.farTerm.Insert(task)
 	}
 
 	// 通知引擎检查是否需要提前唤醒
-	s.engine.NotifyIfEarlier(task.ExpireAt)
+	s.engine.NotifyIfEarlier(wakeAt)
+	return true
 }
 
 // run 主调度循环 — 真正的 Tickless 设计
@@ -235,6 +313,9 @@ func (s *Scheduler) run() {
 
 		// 2. 睡眠到下一个到期时间（或被新任务唤醒）
 		s.engine.SleepUntil(nextWake)
+		if s.isStopped() {
+			return
+		}
 
 		// 3. 推进时间，处理到期任务
 		s.advance()
@@ -254,7 +335,7 @@ func (s *Scheduler) advance() {
 		}
 
 		// 执行任务
-		go s.executeTask(task)
+		s.launchTask(task)
 	}
 
 	// 2. 惰性迁移：拉取即将到期的远期任务
@@ -267,54 +348,104 @@ func (s *Scheduler) migrateFarTermTasks(now int64) {
 	threshold := now + s.nearTermThreshold
 
 	for migrated < s.migrationBatchSize {
-		task := s.farTerm.PeekMin()
+		task := s.farTerm.PopMinBeforeOrEqual(threshold)
 		if task == nil {
 			break
 		}
 
-		// 检查是否需要迁移
-		if task.ExpireAt > threshold {
-			break // 还不需要迁移
-		}
-
-		// 从远期结构移除
-		s.farTerm.PopMin()
-
 		// 如果已取消，跳过
-		if task.Cancelled.Load() {
+		if task.isCancelled() {
+			s.unregisterTask(task)
 			continue
 		}
 
 		// 迁移到近期轮
-		taskTick := task.ExpireAt / s.tickInterval
-		s.nearTerm.Insert(taskTick, task)
-		migrated++
-		s.tasksMigrated.Add(1)
+		if s.insertTask(task) {
+			migrated++
+			s.tasksMigrated.Add(1)
+		} else {
+			s.unregisterTask(task)
+			break
+		}
 	}
+}
+
+func (s *Scheduler) launchTask(task *Task) {
+	s.taskWg.Add(1)
+	go func() {
+		defer s.taskWg.Done()
+		s.executeTask(task)
+	}()
 }
 
 // executeTask 执行任务
 func (s *Scheduler) executeTask(task *Task) {
+	panicked := false
 	defer func() {
 		if r := recover(); r != nil {
 			// 捕获 panic，避免单个任务崩溃影响调度器
+			panicked = true
 		}
-	}()
 
-	task.Fn()
-	s.tasksExecuted.Add(1)
+		if panicked || !task.IsPeriodic() || task.isCancelled() || s.isStopped() {
+			s.unregisterTask(task)
+			return
+		}
 
-	// 处理周期任务：创建新的 Task 实例避免并发修改
-	if task.IsPeriodic() && !task.Cancelled.Load() {
 		now := time.Now().UnixMilli()
 		newTask := &Task{
 			ID:       task.ID,
 			ExpireAt: now + task.Interval,
 			Interval: task.Interval,
 			Fn:       task.Fn,
+			state:    task.state,
 		}
-		s.insertTask(newTask)
+		if !s.insertTask(newTask) {
+			s.unregisterTask(newTask)
+		}
+	}()
+
+	task.Fn()
+	s.tasksExecuted.Add(1)
+}
+
+func (s *Scheduler) registerTask(id string, periodic bool) *taskState {
+	state := &taskState{periodic: periodic}
+	s.taskMu.Lock()
+	s.taskState[id] = state
+	s.taskMu.Unlock()
+	return state
+}
+
+func (s *Scheduler) unregisterTask(task *Task) {
+	if task.state == nil {
+		return
 	}
+	s.taskMu.Lock()
+	if s.taskState[task.ID] == task.state {
+		delete(s.taskState, task.ID)
+	}
+	s.taskMu.Unlock()
+}
+
+func (s *Scheduler) isStopped() bool {
+	select {
+	case <-s.ctx.Done():
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Scheduler) tickForTask(task *Task, now int64) int64 {
+	if task.ExpireAt <= now {
+		return now / s.tickInterval
+	}
+	tick := task.ExpireAt / s.tickInterval
+	if task.ExpireAt%s.tickInterval != 0 {
+		tick++
+	}
+	return tick
 }
 
 // Stats 返回统计信息

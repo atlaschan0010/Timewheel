@@ -147,8 +147,10 @@ func (sl *SkipList) deleteNode(target *SkipListNode) {
 		sl.level--
 	}
 
-	delete(sl.taskMap, target.task.ID)
-	sl.length--
+	if node, exists := sl.taskMap[target.task.ID]; exists && node == target {
+		delete(sl.taskMap, target.task.ID)
+		sl.length--
+	}
 }
 
 // DeleteByID 根据任务 ID 删除任务
@@ -163,6 +165,23 @@ func (sl *SkipList) DeleteByID(taskID string) *Task {
 
 	task := node.task
 	sl.deleteNode(node)
+	return task
+}
+
+// LazyDeleteByID 根据任务 ID 惰性删除任务，仅移除索引并标记取消。
+func (sl *SkipList) LazyDeleteByID(taskID string) *Task {
+	sl.mu.Lock()
+	defer sl.mu.Unlock()
+
+	node, exists := sl.taskMap[taskID]
+	if !exists {
+		return nil
+	}
+
+	task := node.task
+	task.markCancelled()
+	delete(sl.taskMap, taskID)
+	sl.length--
 	return task
 }
 
@@ -182,13 +201,37 @@ func (sl *SkipList) PopMin() *Task {
 	sl.mu.Lock()
 	defer sl.mu.Unlock()
 
-	if sl.head.forward[0] == nil {
-		return nil
+	for sl.head.forward[0] != nil {
+		node := sl.head.forward[0]
+		sl.deleteNode(node)
+		if !node.task.isCancelled() {
+			return node.task
+		}
 	}
 
-	node := sl.head.forward[0]
-	sl.deleteNode(node)
-	return node.task
+	return nil
+}
+
+// PopMinBeforeOrEqual 原子弹出 ExpireAt <= threshold 的最小未取消任务。
+func (sl *SkipList) PopMinBeforeOrEqual(threshold int64) *Task {
+	sl.mu.Lock()
+	defer sl.mu.Unlock()
+
+	for sl.head.forward[0] != nil {
+		node := sl.head.forward[0]
+		task := node.task
+		if task.isCancelled() {
+			sl.deleteNode(node)
+			continue
+		}
+		if task.ExpireAt > threshold {
+			return nil
+		}
+		sl.deleteNode(node)
+		return task
+	}
+
+	return nil
 }
 
 // Len 返回元素数量

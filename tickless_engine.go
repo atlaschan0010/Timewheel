@@ -1,7 +1,6 @@
 package timewheel
 
 import (
-	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -15,8 +14,6 @@ type TicklessEngine struct {
 
 	// 最早到期时间
 	earliestExpire atomic.Int64 // 毫秒时间戳，0 表示无任务
-
-	mu sync.Mutex
 }
 
 // NewTicklessEngine 创建新的无空转唤醒引擎

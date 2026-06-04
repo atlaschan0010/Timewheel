@@ -60,25 +60,61 @@ func (sw *SparseWheel) Insert(tick int64, task *Task) {
 	sw.taskIndex[task.ID] = tick
 }
 
-// Delete 从时间轮中删除任务 — O(1) 通过反向索引
-func (sw *SparseWheel) Delete(taskID string) bool {
+// Cancel 惰性取消任务：移除反向索引，但保留 bucket 中的任务直到到期弹出。
+func (sw *SparseWheel) Cancel(taskID string) *Task {
 	sw.mu.Lock()
 	defer sw.mu.Unlock()
 
 	tick, exists := sw.taskIndex[taskID]
 	if !exists {
-		return false
+		return nil
+	}
+
+	bucket, ok := sw.buckets[tick]
+	if !ok {
+		delete(sw.taskIndex, taskID)
+		return nil
+	}
+
+	task, taskExists := bucket[taskID]
+	if !taskExists {
+		delete(sw.taskIndex, taskID)
+		return nil
+	}
+
+	task.markCancelled()
+	delete(sw.taskIndex, taskID)
+	return task
+}
+
+// DeleteTask 从时间轮中物理删除任务 — O(1) 通过反向索引
+func (sw *SparseWheel) DeleteTask(taskID string) *Task {
+	sw.mu.Lock()
+	defer sw.mu.Unlock()
+
+	return sw.deleteTaskLocked(taskID)
+}
+
+// Delete 从时间轮中删除任务 — O(1) 通过反向索引
+func (sw *SparseWheel) Delete(taskID string) bool {
+	return sw.DeleteTask(taskID) != nil
+}
+
+func (sw *SparseWheel) deleteTaskLocked(taskID string) *Task {
+	tick, exists := sw.taskIndex[taskID]
+	if !exists {
+		return nil
 	}
 
 	bucket, ok := sw.buckets[tick]
 	if !ok {
 		// 索引不一致，清理
 		delete(sw.taskIndex, taskID)
-		return false
+		return nil
 	}
 
 	if task, taskExists := bucket[taskID]; taskExists {
-		task.Cancelled.Store(true)
+		task.markCancelled()
 		delete(bucket, taskID)
 		delete(sw.taskIndex, taskID)
 
@@ -87,11 +123,11 @@ func (sw *SparseWheel) Delete(taskID string) bool {
 			delete(sw.buckets, tick)
 			sw.removeTickFromHeap(tick)
 		}
-		return true
+		return task
 	}
 
 	delete(sw.taskIndex, taskID)
-	return false
+	return nil
 }
 
 // Get 获取指定 tick 的 bucket（不删除）
@@ -171,8 +207,8 @@ func (sw *SparseWheel) PopTicksUpTo(maxTick int64) []*Task {
 // PeekNextTick 查看下一个有任务的 tick — O(1) 通过最小堆
 // 返回 tick 和是否存在
 func (sw *SparseWheel) PeekNextTick() (int64, bool) {
-	sw.mu.RLock()
-	defer sw.mu.RUnlock()
+	sw.mu.Lock()
+	defer sw.mu.Unlock()
 
 	// 清理堆顶可能已经被删除的 tick
 	for sw.tickHeap.Len() > 0 {

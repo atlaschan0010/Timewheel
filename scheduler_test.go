@@ -1,6 +1,8 @@
 package timewheel
 
 import (
+	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -273,6 +275,193 @@ func TestZeroDelay(t *testing.T) {
 	}
 }
 
+func TestSubMillisecondTickIntervalDoesNotPanic(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.TickInterval = 500 * time.Microsecond
+	cfg.NearTermThreshold = 10 * time.Millisecond
+	s := New(cfg)
+	s.Start()
+	defer s.Stop()
+
+	done := make(chan struct{})
+	s.Schedule(time.Millisecond, func() {
+		close(done)
+	})
+
+	select {
+	case <-done:
+	case <-time.After(100 * time.Millisecond):
+		t.Fatal("task with sub-millisecond tick interval was not executed")
+	}
+}
+
+func TestNearTermWakeTimeIsNotBeforeTaskExpiration(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.TickInterval = 50 * time.Millisecond
+	cfg.NearTermThreshold = time.Second
+	s := New(cfg)
+
+	expireAt := time.Now().UnixMilli() + 75
+	if expireAt%50 == 0 {
+		expireAt++
+	}
+	task := &Task{ID: "no-early", ExpireAt: expireAt, Fn: func() {}}
+
+	s.insertTask(task)
+	nextWake := s.engine.CalculateNextWakeTime()
+
+	if nextWake < expireAt {
+		t.Fatalf("next wake time %d is before task expiration %d", nextWake, expireAt)
+	}
+}
+
+func TestCancelPeriodicTaskWhileCallbackIsRunning(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.TickInterval = time.Millisecond
+	s := New(cfg)
+	s.Start()
+	defer s.Stop()
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var count atomic.Int32
+
+	taskID := s.SchedulePeriodic(10*time.Millisecond, func() {
+		if count.Add(1) == 1 {
+			close(entered)
+			<-release
+		}
+	})
+
+	select {
+	case <-entered:
+	case <-time.After(100 * time.Millisecond):
+		t.Fatal("periodic task did not start")
+	}
+
+	if !s.Cancel(taskID) {
+		t.Fatal("Cancel returned false for a running periodic task")
+	}
+	close(release)
+
+	time.Sleep(50 * time.Millisecond)
+	if got := count.Load(); got != 1 {
+		t.Fatalf("periodic task rescheduled after cancellation; executions=%d", got)
+	}
+}
+
+func TestCancelRunningOneShotTaskReturnsFalse(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.TickInterval = time.Millisecond
+	s := New(cfg)
+	s.Start()
+	defer s.Stop()
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	taskID := s.Schedule(0, func() {
+		close(entered)
+		<-release
+	})
+
+	select {
+	case <-entered:
+	case <-time.After(100 * time.Millisecond):
+		t.Fatal("one-shot task did not start")
+	}
+
+	if s.Cancel(taskID) {
+		t.Fatal("Cancel returned true for a one-shot task that was already running")
+	}
+	close(release)
+}
+
+func TestStopWaitsForRunningTask(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.TickInterval = time.Millisecond
+	s := New(cfg)
+	s.Start()
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	s.Schedule(0, func() {
+		close(entered)
+		<-release
+	})
+
+	select {
+	case <-entered:
+	case <-time.After(100 * time.Millisecond):
+		t.Fatal("task did not start")
+	}
+
+	stopped := make(chan struct{})
+	go func() {
+		s.Stop()
+		close(stopped)
+	}()
+
+	select {
+	case <-stopped:
+		t.Fatal("Stop returned before the running task completed")
+	case <-time.After(20 * time.Millisecond):
+	}
+
+	close(release)
+
+	select {
+	case <-stopped:
+	case <-time.After(100 * time.Millisecond):
+		t.Fatal("Stop did not return after the running task completed")
+	}
+}
+
+func TestLazyDeleteEnabledLeavesBucketUntilPop(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.TickInterval = 10 * time.Millisecond
+	cfg.LazyDeleteEnabled = true
+	s := New(cfg)
+
+	taskID := s.ScheduleWithID("lazy-delete", 100*time.Millisecond, func() {})
+	if !s.Cancel(taskID) {
+		t.Fatal("Cancel returned false for scheduled task")
+	}
+
+	stats := s.Stats()
+	if stats.NearTermTasks != 0 {
+		t.Fatalf("NearTermTasks = %d, want 0 after lazy cancel removes the index", stats.NearTermTasks)
+	}
+	if s.nearTerm.BucketsCount() == 0 {
+		t.Fatal("lazy delete should leave the cancelled task in its bucket until the bucket is popped")
+	}
+}
+
+func TestLazyDeleteEnabledRemovesFarTermIndex(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.TickInterval = 10 * time.Millisecond
+	cfg.NearTermThreshold = 20 * time.Millisecond
+	cfg.LazyDeleteEnabled = true
+	s := New(cfg)
+
+	taskID := s.ScheduleWithID("lazy-far-delete", 100*time.Millisecond, func() {})
+	stats := s.Stats()
+	if stats.FarTermTasks != 1 {
+		t.Fatalf("FarTermTasks = %d, want 1 before cancel", stats.FarTermTasks)
+	}
+
+	if !s.Cancel(taskID) {
+		t.Fatal("Cancel returned false for far-term scheduled task")
+	}
+
+	stats = s.Stats()
+	if stats.FarTermTasks != 0 {
+		t.Fatalf("FarTermTasks = %d, want 0 after lazy cancel removes the index", stats.FarTermTasks)
+	}
+	if popped := s.farTerm.PopMinBeforeOrEqual(time.Now().Add(time.Second).UnixMilli()); popped != nil {
+		t.Fatalf("lazy-cancelled far-term task should be discarded when popped, got %v", popped.ID)
+	}
+}
+
 // TestSparseWheel 测试稀疏时间轮
 func TestSparseWheel(t *testing.T) {
 	sw := NewSparseWheel()
@@ -391,6 +580,32 @@ func TestSparseWheelPeekNextTick(t *testing.T) {
 	}
 }
 
+func TestSparseWheelConcurrentPeekNextTickAfterDelete(t *testing.T) {
+	sw := NewSparseWheel()
+	for i := 0; i < 100; i++ {
+		sw.Insert(int64(i+1), &Task{ID: fmt.Sprintf("task-%d", i), ExpireAt: int64(i + 1)})
+	}
+	for i := 0; i < 100; i++ {
+		if !sw.Delete(fmt.Sprintf("task-%d", i)) {
+			t.Fatalf("Delete task-%d returned false", i)
+		}
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 100; j++ {
+				if _, exists := sw.PeekNextTick(); exists {
+					t.Error("PeekNextTick returned a tick after all tasks were deleted")
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
 // TestSparseWheelDuplicateID 测试相同 ID 插入到不同 tick
 func TestSparseWheelDuplicateID(t *testing.T) {
 	sw := NewSparseWheel()
@@ -482,6 +697,26 @@ func TestSkipListDuplicateInsert(t *testing.T) {
 	min := sl.PeekMin()
 	if min.ExpireAt != 200 {
 		t.Errorf("ExpireAt = %d, want 200 (after update)", min.ExpireAt)
+	}
+}
+
+func TestSkipListPopMinBeforeOrEqual(t *testing.T) {
+	sl := NewSkipList()
+	due := &Task{ID: "due", ExpireAt: 100}
+	later := &Task{ID: "later", ExpireAt: 200}
+	sl.Insert(later)
+	sl.Insert(due)
+
+	popped := sl.PopMinBeforeOrEqual(100)
+	if popped == nil || popped.ID != "due" {
+		t.Fatalf("PopMinBeforeOrEqual(100) = %v, want due task", popped)
+	}
+
+	if popped := sl.PopMinBeforeOrEqual(100); popped != nil {
+		t.Fatalf("PopMinBeforeOrEqual(100) returned %v, want nil after due task was popped", popped)
+	}
+	if sl.Len() != 1 {
+		t.Fatalf("Len = %d, want 1", sl.Len())
 	}
 }
 

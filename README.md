@@ -138,10 +138,10 @@ scheduler := timewheel.New(cfg)
 
 | 参数 | 默认值 | 说明 |
 |------|--------|------|
-| `TickInterval` | 1ms | 近期轮的最小精度。影响任务触发的时间误差上界 |
+| `TickInterval` | 1ms | 近期轮的最小精度。影响任务触发的时间误差上界；低于 1ms 的配置会按 1ms 处理 |
 | `NearTermThreshold` | 60s | 近期/远期分界线。低于此值的任务进入稀疏时间轮，否则进入跳表 |
 | `MigrationBatchSize` | 128 | 每次 tick 最多从远期结构迁移到近期轮的任务数，防止迁移风暴 |
-| `LazyDeleteEnabled` | true | 启用惰性删除，取消时标记而非立即物理删除 |
+| `LazyDeleteEnabled` | true | 启用惰性删除，取消时标记并移除索引，底层节点在到期弹出时物理清理 |
 
 ### 调优建议
 
@@ -201,7 +201,7 @@ fmt.Printf("Far-term:   %d\n", stats.FarTermTasks)
 
 ```go
 scheduler.Start() // 启动调度引擎（幂等，多次调用安全）
-scheduler.Stop()  // 停止调度引擎，等待当前执行完成
+scheduler.Stop()  // 停止调度引擎，等待当前执行中的回调完成
 ```
 
 ## 📊 性能
